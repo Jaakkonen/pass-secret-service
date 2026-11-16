@@ -1,10 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
-    env,
+    env, fmt,
     fs::{FileType, Metadata},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
 };
 use tokio::{
     fs::{
@@ -13,16 +14,32 @@ use tokio::{
     },
     io::AsyncWriteExt,
     process::Command,
+    sync::{Mutex, OnceCell},
 };
 
 use crate::error::{Error, Result};
 
-#[derive(Debug)]
+/// Shared by every concurrent reader of one item; dropped once they finish.
+type DecryptionInFlight = Arc<OnceCell<Vec<u8>>>;
+
 pub struct PasswordStore {
     pub directory: PathBuf,
     gpg_opts: Option<String>,
     file_mode: u32,
     dir_mode: u32,
+    decryptions_in_flight: Mutex<HashMap<PathBuf, DecryptionInFlight>>,
+}
+
+// Not derived: the in-flight decryptions hold plaintext secrets.
+impl fmt::Debug for PasswordStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordStore")
+            .field("directory", &self.directory)
+            .field("gpg_opts", &self.gpg_opts)
+            .field("file_mode", &self.file_mode)
+            .field("dir_mode", &self.dir_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PasswordStore {
@@ -33,6 +50,7 @@ impl PasswordStore {
             gpg_opts: Some(format!("--homedir={}", gpg_home.display())),
             file_mode: 0o600,
             dir_mode: 0o700,
+            decryptions_in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -67,6 +85,7 @@ impl PasswordStore {
             gpg_opts,
             dir_mode,
             file_mode,
+            decryptions_in_flight: Mutex::new(HashMap::new()),
         })
     }
 
@@ -98,10 +117,8 @@ impl PasswordStore {
         command
     }
 
-    /// Read a single password at the given path
-    pub async fn read_password(&self, path: impl AsRef<Path>, can_prompt: bool) -> Result<Vec<u8>> {
-        let contents = read(self.get_full_secret_path(path)).await?;
-
+    async fn decrypt_password(&self, full_path: &Path, can_prompt: bool) -> Result<Vec<u8>> {
+        let contents = read(full_path).await?;
         let mut command = self.make_gpg_process();
 
         if !can_prompt {
@@ -126,6 +143,36 @@ impl PasswordStore {
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             ))
         }
+    }
+
+    /// Read a single password at the given path.
+    ///
+    /// The first caller runs gpg. Concurrent callers for the same item await
+    /// that decryption instead of starting their own, so a caller that may not
+    /// prompt can wait on a decryption that is prompting. If the decryption
+    /// fails, each waiting caller retries with its own `can_prompt`.
+    pub async fn read_password(&self, path: impl AsRef<Path>, can_prompt: bool) -> Result<Vec<u8>> {
+        let full_path = self.get_full_secret_path(path);
+        let entry = Arc::clone(
+            self.decryptions_in_flight
+                .lock()
+                .await
+                .entry(full_path.clone())
+                .or_default(),
+        );
+
+        let result = entry
+            .get_or_try_init(|| self.decrypt_password(&full_path, can_prompt))
+            .await
+            .cloned();
+        let mut in_flight = self.decryptions_in_flight.lock().await;
+        if in_flight
+            .get(&full_path)
+            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+        {
+            in_flight.remove(&full_path);
+        }
+        result
     }
 
     /// Look for a `.gpg-id` file starting from `dir` up to `self.directory`.
@@ -163,6 +210,10 @@ impl PasswordStore {
     /// write a single password
     pub async fn write_password(&self, path: impl AsRef<Path>, value: Vec<u8>) -> Result {
         let full_path = self.get_full_secret_path(path);
+        // Readers that start after this write must not join a decryption of
+        // the old file. Drop the entry now and again once the file is
+        // replaced, for readers that started while gpg was encrypting.
+        self.decryptions_in_flight.lock().await.remove(&full_path);
 
         let dir = full_path.parent().expect("path is a file");
 
@@ -194,10 +245,11 @@ impl PasswordStore {
                 .create(true)
                 .truncate(true)
                 .mode(self.file_mode)
-                .open(full_path)
+                .open(&full_path)
                 .await?;
 
             file.write_all(&output.stdout).await?;
+            self.decryptions_in_flight.lock().await.remove(&full_path);
 
             Ok(())
         } else {
@@ -209,7 +261,8 @@ impl PasswordStore {
 
     pub async fn delete_password(&self, path: impl AsRef<Path>) -> Result {
         let full_path = self.get_full_secret_path(path);
-        match remove_file(full_path).await {
+        self.decryptions_in_flight.lock().await.remove(&full_path);
+        match remove_file(&full_path).await {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -370,5 +423,171 @@ impl PasswordStore {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::{tempdir, TempDir};
+
+    use super::*;
+
+    const RECIPIENT: &str = "pass-secret-service-test@example.invalid";
+
+    /// A password store encrypting to a throwaway GPG key.
+    struct TestStore {
+        _dir: TempDir,
+        gpg_home: PathBuf,
+        pass: PasswordStore,
+    }
+
+    impl TestStore {
+        async fn new() -> Self {
+            let dir = tempdir().unwrap();
+            let gpg_home = dir.path().join("gnupg");
+            std::fs::create_dir(&gpg_home).unwrap();
+            std::fs::set_permissions(&gpg_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let output = Command::new("gpg")
+                .arg("--batch")
+                .arg("--homedir")
+                .arg(&gpg_home)
+                .args([
+                    "--passphrase",
+                    "",
+                    "--quick-generate-key",
+                    RECIPIENT,
+                    "rsa2048",
+                    "encr",
+                    "0",
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "failed to create test GPG key: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let store_dir = dir.path().join("password-store");
+            std::fs::create_dir(&store_dir).unwrap();
+            std::fs::write(store_dir.join(".gpg-id"), RECIPIENT).unwrap();
+
+            let pass = PasswordStore::for_test(store_dir, &gpg_home);
+            Self {
+                _dir: dir,
+                gpg_home,
+                pass,
+            }
+        }
+
+        fn secret_path(&self, name: &str) -> PathBuf {
+            self.pass.get_full_secret_path(name)
+        }
+
+        /// Pretend that a decryption of `name` is in flight and will yield `value`.
+        async fn start_fake_decryption(&self, name: &str, value: &[u8]) {
+            let entry = Arc::new(OnceCell::new_with(Some(value.to_vec())));
+            self.pass
+                .decryptions_in_flight
+                .lock()
+                .await
+                .insert(self.secret_path(name), entry);
+        }
+    }
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("gpgconf")
+                .arg("--homedir")
+                .arg(&self.gpg_home)
+                .args(["--kill", "gpg-agent"])
+                .status();
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_return_the_secret_and_retain_nothing() {
+        let store = TestStore::new().await;
+        store
+            .pass
+            .write_password("item", b"secret value".to_vec())
+            .await
+            .unwrap();
+
+        let reads =
+            futures_util::future::join_all((0..8).map(|_| store.pass.read_password("item", false)))
+                .await;
+
+        for read in reads {
+            assert_eq!(read.unwrap(), b"secret value");
+        }
+        assert!(store.pass.decryptions_in_flight.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_joins_a_decryption_in_flight() {
+        let store = TestStore::new().await;
+        store
+            .pass
+            .write_password("item", b"secret value".to_vec())
+            .await
+            .unwrap();
+        store.start_fake_decryption("item", b"joined").await;
+
+        // A reader that starts its own decryption would get the real secret.
+        assert_eq!(
+            store.pass.read_password("item", false).await.unwrap(),
+            b"joined"
+        );
+        assert!(store.pass.decryptions_in_flight.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_drops_a_decryption_in_flight() {
+        let store = TestStore::new().await;
+        store
+            .pass
+            .write_password("item", b"old".to_vec())
+            .await
+            .unwrap();
+        store.start_fake_decryption("item", b"old").await;
+
+        store
+            .pass
+            .write_password("item", b"new".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.pass.read_password("item", false).await.unwrap(),
+            b"new"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_drops_a_decryption_in_flight() {
+        let store = TestStore::new().await;
+        store
+            .pass
+            .write_password("item", b"old".to_vec())
+            .await
+            .unwrap();
+        store.start_fake_decryption("item", b"old").await;
+
+        store.pass.delete_password("item").await.unwrap();
+
+        assert!(store.pass.read_password("item", false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_read_is_not_retained() {
+        let store = TestStore::new().await;
+
+        assert!(store.pass.read_password("missing", false).await.is_err());
+        assert!(store.pass.decryptions_in_flight.lock().await.is_empty());
     }
 }
