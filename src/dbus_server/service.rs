@@ -266,6 +266,9 @@ impl Service<'static> {
         objects: Vec<OwnedObjectPath>,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> Result<(Vec<ObjectPath<'_>>, ObjectPath<'_>)> {
+        // Whatever is locked, cached secrets must not outlive a Lock request.
+        self.store.get_pass().clear_secret_cache();
+
         if self.forget_password_on_lock {
             // all parent collection directories for the items given
             let mut collection_dirs = HashSet::<PathBuf>::new();

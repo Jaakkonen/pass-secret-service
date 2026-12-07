@@ -27,7 +27,7 @@ A systemd user unit and a D-Bus session activation file are located in the `syst
 ## Usage
 
 ```
-Usage: pass-secret-service [-d <path>] [-f] [-n] [-V] [--log-level <log-level>] [<command>] [<args>]
+Usage: pass-secret-service [-d <path>] [-f] [-n] [--secret-cache-ttl <secret-cache-ttl>] [-V] [--log-level <log-level>] [<command>] [<args>]
 
 Background daemon for pass-secret-service: An implementation of org.freedesktop.secrets using pass
 
@@ -40,6 +40,10 @@ Options:
   -n, --notify-on-access
                     send a desktop notification via org.freedesktop.Notifications
                     whenever a secret is accessed
+  --secret-cache-ttl
+                    keep decrypted secrets in memory for this many seconds after
+                    decrypting them, so repeated reads skip gpg. Off (0) by
+                    default
   -V, --version     print the current version
   --log-level       log level (overridden by $RUST_LOG environment variable)
                     uses env_logger syntax
@@ -70,6 +74,18 @@ systemctl --user edit pass-secret-service.service
 [Service]
 ExecStart=
 ExecStart=/usr/bin/pass-secret-service -n
+```
+
+### Caching decrypted secrets (`--secret-cache-ttl`)
+
+Every read of a secret runs `gpg --decrypt`. With a key on a smartcard or a TPM each decryption can take a noticeable fraction of a second, and gpg-agent runs them one at a time. Clients such as CLI tools that read the same secret on every run then wait for it every time.
+
+Off by default. With `--secret-cache-ttl <seconds>`, a decrypted secret is kept in the service's memory for that many seconds after it was decrypted, and reads of it in that time skip gpg. Reading a cached secret does not extend its time. Time spent suspended counts: a secret is never served after its time is up, and its memory is freed within a minute of resuming. The value is not capped. A cached secret is dropped early when the item is changed or deleted (also when this is done with `pass` or `git` directly on the store, which is noticed from the file's inode, size and timestamps; on a file system with coarse timestamps, a rewrite within the same timestamp tick as the decryption can go unnoticed until the time is up), when its collection is deleted, and on any `Lock` call. Nothing is written to disk; everything is gone when the service exits.
+
+While a secret is cached it can be read without gpg, so it is available even if gpg-agent has since forgotten the passphrase or the card was removed. Locking the screen or suspending does not clear it unless something sends the service a `Lock` call. Access notifications and last-access tracking work the same for cached reads.
+
+```sh
+pass-secret-service --secret-cache-ttl 600
 ```
 
 ### Getting the last secret accessor (#20)
