@@ -758,86 +758,14 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        path::{Path, PathBuf},
-    };
-
-    use tempfile::{tempdir, TempDir};
-    use tokio::{fs, process::Command};
-
     use super::*;
-
-    const RECIPIENT: &str = "pass-secret-service-test@example.invalid";
-
-    struct MockGpgHome {
-        temp_dir: TempDir,
-        path: PathBuf,
-    }
-
-    impl MockGpgHome {
-        async fn new() -> Self {
-            let temp_dir = tempdir().unwrap();
-            let path = temp_dir.path().join("gnupg");
-            fs::create_dir(&path).await.unwrap();
-            fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .await
-                .unwrap();
-
-            let output = Command::new("gpg")
-                .arg("--batch")
-                .arg("--homedir")
-                .arg(&path)
-                .args([
-                    "--passphrase",
-                    "",
-                    "--quick-generate-key",
-                    RECIPIENT,
-                    "rsa2048",
-                    "encr",
-                    "0",
-                ])
-                .output()
-                .await
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "failed to create test GPG key: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-
-            Self { temp_dir, path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-
-        fn temp_path(&self) -> &Path {
-            self.temp_dir.path()
-        }
-    }
-
-    impl Drop for MockGpgHome {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("gpgconf")
-                .arg("--homedir")
-                .arg(&self.path)
-                .args(["--kill", "gpg-agent"])
-                .status();
-        }
-    }
+    use crate::test_utils::MockGpgHome;
 
     #[tokio::test]
     async fn delete_secret_removes_all_secret_storage() {
         let gpg_home = MockGpgHome::new().await;
-        let password_store_dir = gpg_home.temp_path().join("password-store");
-        fs::create_dir(&password_store_dir).await.unwrap();
-        fs::write(password_store_dir.join(".gpg-id"), RECIPIENT)
-            .await
-            .unwrap();
-
-        let pass = PasswordStore::for_test(password_store_dir.clone(), gpg_home.path());
+        let pass = gpg_home.password_store().await;
+        let password_store_dir = pass.directory.clone();
         let store = RedbSecretStore::new(&pass).await.unwrap();
         let collection_id = Arc::new(
             store
