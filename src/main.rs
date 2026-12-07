@@ -23,6 +23,8 @@ mod dbus_server;
 mod error;
 mod pass;
 mod secret_store;
+#[cfg(test)]
+mod test_utils;
 
 // Constants from the spec
 const WELL_KNOWN_NAME: &'static str = "org.freedesktop.secrets";
