@@ -1,4 +1,4 @@
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Duration};
 
 use cli::CliArgs;
 use dbus_server::service::Service;
@@ -35,9 +35,11 @@ async fn run(args: CliArgs) -> Result {
         None | Some(CliSubcommand::RunService(_)) => {
             // None = no subcommand given. Default is to run service
 
-            let pass = Box::leak(Box::new(PasswordStore::from_env(
-                args.password_store_dir.map(|d| d.into()),
-            )?));
+            let mut pass = PasswordStore::from_env(args.password_store_dir.map(|d| d.into()))?;
+            if args.secret_cache_ttl > 0 {
+                pass.cache_secrets_for(Duration::from_secs(args.secret_cache_ttl));
+            }
+            let pass = Box::leak(Box::new(pass));
 
             let connection = Connection::session().await?;
 

@@ -15,6 +15,11 @@ pub struct CliArgs {
     #[argh(switch, short = 'n', long = "notify-on-access")]
     pub notify_on_access: bool,
 
+    /// keep decrypted secrets in memory for this many seconds after
+    /// decrypting them, so repeated reads skip gpg. Off (0) by default
+    #[argh(option, long = "secret-cache-ttl", default = "0")]
+    pub secret_cache_ttl: u64,
+
     /// print the current version
     #[argh(switch, short = 'V', long = "version")]
     pub print_version: bool,
